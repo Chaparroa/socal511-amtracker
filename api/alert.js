@@ -1,16 +1,12 @@
-// Checks every actively-watched (train, station) pair and sends a web push alert
-// to whichever devices are watching it, if it's delayed. Called by cron-job.org
-// on a fixed cadence (see plan doc / README) — polling frequency per pair is
-// self-throttled below, relative to that pair's own scheduled arrival time, so
-// the cron cadence just needs to be at least as fine as the tightest tier.
+// Sends each watched (train, station) pair four check-ins: 45, 30 and 15 minutes
+// before scheduled arrival, and at scheduled arrival. Called by cron-job.org every
+// 3 minutes (or finer); polling per pair is self-throttled below.
 import { fetchTrain } from 'amtrak';
 import webpush        from 'web-push';
 import { redis, redisConfigured } from '../lib/redis.js';
+import { dueCheckin, checkinMessage, pickRun, scheduledAt, expectedAt } from '../lib/checkins.js';
 
-const DELAY_MIN    = 5;
-const COOLDOWN_MS  = 45 * 60 * 1000;
-const WORSEN_MIN   = 10;
-const DEDUP_TTL    = 60 * 60 * 24;       // 1 day
+const SENT_TTL     = 60 * 60 * 24 * 2;   // remembers which check-ins went out
 const SCHED_TTL    = 60 * 60 * 24 * 14;  // 14 days — self-refreshes on every observation
 const SCHED_PENDING_TTL = 60 * 60 * 24 * 3; // never-observed pairs quietly expire and retry later
 const TRACKER_BASE = 'https://socal511-amtracker.vercel.app';
@@ -20,11 +16,11 @@ const TRACKER_BASE = 'https://socal511-amtracker.vercel.app';
 const SERVICE_HOUR_START = 5;
 const SERVICE_HOUR_END   = 22;
 
+// Kept under the cron cadence so timing jitter can't skip a tick.
 const INTERVAL_MS = {
-  bootstrap: 45 * 60 * 1000,
-  loose:     10 * 60 * 1000,
-  tight:      3 * 60 * 1000,
-  tail:      10 * 60 * 1000,
+  bootstrap: 44 * 60 * 1000,
+  loose:      9 * 60 * 1000,
+  tight:          50 * 1000,
 };
 
 // ── Pacific-time helpers ────────────────────────────────────────────
@@ -44,22 +40,14 @@ function minutesOfDay(date) {
 }
 
 // Which polling tier a pair is in right now, given minutes-until-scheduled-arrival.
-// Mirrors the old hand-tuned 10/3/10 cron windows, but relative to each train's
-// own arrival instead of a fixed wall-clock hour.
 function tierFor(nowMin, schedMin) {
   if (schedMin == null) return 'bootstrap';
   let delta = schedMin - nowMin; // minutes until scheduled arrival
   if (delta > 720) delta -= 1440;   // normalize across midnight
   if (delta < -720) delta += 1440;
-  if (delta > 120 || delta < -135) return null; // outside the watch window entirely
-  if (delta > 60) return 'loose';    // T-120 .. T-60
-  if (delta >= -15) return 'tight';  // T-60 .. T+15
-  return 'tail';                     // T+15 .. T+135
-}
-
-function delayMin(estIso, schIso) {
-  if (!estIso || !schIso) return 0;
-  return Math.round((new Date(estIso) - new Date(schIso)) / 60000);
+  if (delta > 120 || delta < -5) return null; // outside the watch window entirely
+  if (delta > 55) return 'loose';  // keeps the cached schedule fresh
+  return 'tight';                  // covers every check-in
 }
 
 function pairKey(train, station) { return `${train}|${station}`; }
@@ -147,7 +135,7 @@ export default async function handler(req, res) {
       try {
         const raw = await fetchTrain(num);
         const trains = Array.isArray(raw) ? raw : raw ? Object.values(raw).flat() : [];
-        trainData.set(num, trains[0] || null);
+        trainData.set(num, trains);
       } catch {
         trainData.set(num, null);
       }
@@ -160,10 +148,10 @@ export default async function handler(req, res) {
 
     const results = [];
     for (const pair of duePairs) {
-      const train    = trainData.get(pair.train);
+      const stop     = pickRun(trainData.get(pair.train), pair.station, Date.now());
       const schedKey = `sched:${pair.train}:${pair.station}`;
 
-      if (!train) {
+      if (!stop) {
         // Not currently active — advance the throttle, leave any known schedule alone
         const ttl = pair.prevSched?.schedMin != null ? SCHED_TTL : SCHED_PENDING_TTL;
         await redis('SET', schedKey, JSON.stringify({
@@ -175,55 +163,42 @@ export default async function handler(req, res) {
         continue;
       }
 
-      const stations = train.stations || [];
-      const myStop   = stations.find(s => s.code === pair.station);
-      const stationName = myStop?.name || pair.stationName || pair.station;
-
-      let delay = 0;
-      let observedSchedMin = pair.prevSched?.schedMin ?? null;
-      if (myStop?.arr && myStop?.schArr) {
-        delay = delayMin(myStop.arr, myStop.schArr);
-        observedSchedMin = minutesOfDay(new Date(myStop.schArr));
-      } else {
-        const last = [...stations].reverse().find(s => s.arr && s.schArr);
-        if (last) delay = delayMin(last.arr, last.schArr);
-      }
+      const stationName = stop.name || pair.stationName || pair.station;
+      const sch = scheduledAt(stop);
 
       await redis('SET', schedKey, JSON.stringify({
-        schedMin: observedSchedMin, lastObservedAt: Date.now(), lastPolledAt: Date.now(),
+        schedMin: minutesOfDay(new Date(sch)), lastObservedAt: Date.now(), lastPolledAt: Date.now(),
       }), 'EX', SCHED_TTL);
 
-      if (delay <= DELAY_MIN) {
-        results.push({ pair: pair.key, tier: pair.tier, status: 'on_time', delay });
+      const checkin = dueCheckin((new Date(sch) - Date.now()) / 60000);
+      if (checkin === null) {
+        results.push({ pair: pair.key, tier: pair.tier, status: 'no_checkin_due' });
+        continue;
+      }
+      if (stop.status === 'Departed' || !expectedAt(stop)) {
+        results.push({ pair: pair.key, tier: pair.tier, status: 'no_live_estimate_or_departed', checkin });
         continue;
       }
 
-      const dedupKey = `dedup:${pair.train}:${pair.station}`;
-      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Los_Angeles' });
-
-      const existingRaw = await redis('GET', dedupKey);
-      let existing = null;
-      try { existing = existingRaw ? JSON.parse(existingRaw) : null; } catch { existing = null; }
-
-      if (existing && existing.date === today) {
-        const tooSoon = (Date.now() - existing.sentAt) < COOLDOWN_MS;
-        const notMuchWorse = delay < existing.delay + WORSEN_MIN;
-        if (tooSoon && notMuchWorse) {
-          results.push({ pair: pair.key, tier: pair.tier, status: 'deduped', delay, lastDelay: existing.delay });
-          continue;
-        }
+      // Claim this check-in first so overlapping ticks can't send it twice.
+      const sentKey = `checkin:${pair.train}:${pair.station}:${sch.slice(0, 10)}:${checkin}`;
+      const claimed = await redis('SET', sentKey, '1', 'NX', 'EX', SENT_TTL);
+      if (!claimed) {
+        results.push({ pair: pair.key, tier: pair.tier, status: 'already_sent', checkin });
+        continue;
       }
 
-      const statusMsg = train.statusMsg ? ` (${train.statusMsg})` : '';
-      const title = `Train ${pair.train} — ${delay} min delay`;
-      const body  = `Running ${delay} min late${statusMsg}. Your stop: ${stationName}.`;
-      const url   = `${TRACKER_BASE}/train/${pair.train}?station=${pair.station}`;
+      const { title, body, delay } = checkinMessage({ train: pair.train, stationName, stop, checkin });
+      const url = `${TRACKER_BASE}/train/${pair.train}?station=${pair.station}`;
 
       let pushResult = { skipped: 'VAPID not configured' };
       if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
         const targets = devices.filter(d => pair.deviceIds.has(d.id));
         const sent = await Promise.allSettled(targets.map(d =>
-          webpush.sendNotification(d.subscription, JSON.stringify({ title, body, url }))
+          webpush.sendNotification(d.subscription, JSON.stringify({ title, body, url }), {
+            // Drop rather than deliver late; ask the phone to show it promptly.
+            TTL: checkin === 0 ? 120 : 600, urgency: 'high',
+          })
             .catch(err => {
               if (err.statusCode === 410) deadIds.push(d.id);
               throw err;
@@ -235,8 +210,9 @@ export default async function handler(req, res) {
         };
       }
 
-      await redis('SET', dedupKey, JSON.stringify({ date: today, sentAt: Date.now(), delay }), 'EX', DEDUP_TTL);
-      results.push({ pair: pair.key, tier: pair.tier, status: 'alert_sent', delay, push: pushResult });
+      // Nobody received it: release the claim so the next tick can retry.
+      if (!pushResult.sent) await redis('DEL', sentKey);
+      results.push({ pair: pair.key, tier: pair.tier, status: pushResult.sent ? 'alert_sent' : 'send_failed', checkin, delay, push: pushResult });
     }
 
     if (deadIds.length > 0) {
