@@ -899,28 +899,38 @@
 
   // Delay at a stop the train has already passed — the worse of arr and dep,
   // since a train can arrive on time and then sit.
+  // At a station (status 'Station') only the arrival is real; its dep is still
+  // an estimate, so use arrival alone.
   function passedDelay(stop) {
+    if (stop.status === 'Station') return delayMin(stop.arr, stop.schArr);
     return Math.max(delayMin(stop.arr, stop.schArr), delayMin(stop.dep, stop.schDep));
   }
 
   // Shown only when there's something worth saying: running late, a delay
   // that's changing, or Amtrak flagging a disruption.
-  function renderAlertBand(train, stations, passedStops, currentDelay) {
+  function renderAlertBand(train, stations, passedStops, currentDelay, myStop) {
     const band = document.getElementById('alert-band');
     const lines = [];
 
     if ((train.statusMsg || '').trim()) lines.push(`Amtrak says: ${train.statusMsg.trim().toLowerCase()}`);
 
-    if (passedStops.length > 0 && currentDelay > 5) {
+    // One delay number per screen: if the rider picked a stop they haven't
+    // reached yet, the band uses the same projected delay as the status pill,
+    // and says which stop it's about. Otherwise it's the delay right now.
+    const myStopAhead = myStop && !['Departed', 'Arrived'].includes(myStop.status);
+    const bandDelay   = myStopAhead ? delayMin(myStop.arr, myStop.schArr) : currentDelay;
+    if (passedStops.length > 0 && bandDelay > 5) {
       const atStation = stations.find(s => s.status === 'Station');
-      const next      = stations.find(s => s.status !== 'Departed' && s.status !== 'Arrived');
+      const next      = stations.find(s => !['Departed', 'Arrived', 'Station'].includes(s.status));
       const nextName  = next ? (next.name || next.code) : '';
       let motion;
-      if (atStation)                 motion = `at ${atStation.name || atStation.code}`;
-      else if (train.velocity >= 1)  motion = 'moving';
+      if (atStation)                 motion = `at ${atStation.name || atStation.code} now`;
+      else if (train.velocity >= 1)  motion = nextName ? `heading to ${nextName}` : 'moving';
       else                           motion = nextName ? `stopped before ${nextName}` : 'stopped';
-      const asOf = train.lastValTS ? ` as of ${fmtTime(train.lastValTS)}` : '';
-      lines.push(`${motion} · about ${currentDelay} min late${asOf}`);
+      const late = myStopAhead
+        ? `about ${bandDelay} min late to ${myStop.name || myStop.code}`
+        : `about ${bandDelay} min late`;
+      lines.push(`${motion} · ${late}`);
     }
 
     // Trend over the last few passed stops — enough of a window to smooth
@@ -980,13 +990,18 @@
     // so we have to go by status; picking "last stop with an arr" lands on
     // the final destination, whose padded schedule makes a late train look
     // early (770 was +35 at Chatsworth but "4 min early" into San Diego).
-    const passedStops = stations.filter(s => s.status === 'Departed' || s.status === 'Arrived');
+    // A train sitting at a station has a real arrival time there, which is
+    // fresher than the last stop it left (777 sat at Santa Ana +70 while
+    // the band still said +15 from departing Irvine).
+    const passedStops = stations.filter(s => s.status === 'Departed' || s.status === 'Arrived' || s.status === 'Station');
     const lastPassed  = passedStops[passedStops.length - 1];
     let currentDelay  = 0;
     let asOf          = '';
     if (lastPassed) {
       currentDelay = passedDelay(lastPassed);
-      asOf = ` · as of ${lastPassed.name || lastPassed.code}`;
+      asOf = lastPassed.status === 'Station'
+        ? ` · at ${lastPassed.name || lastPassed.code}`
+        : ` · as of ${lastPassed.name || lastPassed.code}`;
     } else if (stations[0]) {
       currentDelay = delayMin(stations[0].dep, stations[0].schDep);
       asOf = ` · hasn't left ${stations[0].name || stations[0].code} yet`;
@@ -1023,7 +1038,7 @@
     // feed since amtraker carries none of Amtrak's written status messages
     // (statusMsg is ' ' for nearly every Amtrak train; alerts is always []).
     // Note eventCode is the next station's code, not an on-time flag.
-    renderAlertBand(train, stations, passedStops, currentDelay);
+    renderAlertBand(train, stations, passedStops, currentDelay, myStop);
 
     // My station card
     if (myStop) {
