@@ -224,8 +224,7 @@
     }
 
     #last-updated {
-      margin-left: auto;
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
     }
 
@@ -249,13 +248,15 @@
     #status-band {
       padding: 16px;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 12px;
       background: var(--surface);
       border-bottom: 1px solid var(--border);
     }
 
     .status-pill {
+      flex-shrink: 0;
+      white-space: nowrap;
       font-family: 'interstate', sans-serif;
       font-weight: 700;
       font-size: 13px;
@@ -269,10 +270,16 @@
     .status-pill.delayed  { background: var(--red);    color: #fff; }
     .status-pill.unknown  { background: #374151;       color: #9CA3AF; }
 
+    .status-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding-top: 1px; }
     #status-detail {
-      font-size: 14px;
-      color: rgba(255,255,255,0.7);
+      font-size: 16px;
+      font-weight: 600;
+      color: #fff;
     }
+    #status-eta { font-size: 14px; color: rgba(255,255,255,0.75); }
+    #status-eta:empty { display: none; }
+    #status-eta .eta-time { font-family: 'interstate', sans-serif; font-weight: 700; color: #fff; }
+    #status-eta .eta-time.delayed { color: var(--yellow); }
 
     /* ── Station chip (which stop the status is about) ── */
     #station-bar {
@@ -366,59 +373,6 @@
       display: flex;
       flex-direction: column;
       gap: 0;
-    }
-
-    /* Your station card */
-    .my-station {
-      background: var(--accent);
-      padding: 20px 16px;
-      border-bottom: 1px solid rgba(255,255,255,0.1);
-    }
-
-    .my-station-label {
-      font-family: 'interstate', sans-serif;
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.14em;
-      text-transform: uppercase;
-      color: rgba(255,255,255,0.55);
-      margin-bottom: 6px;
-    }
-
-    .my-station h2 {
-      font-family: 'interstate', sans-serif;
-      font-weight: 700;
-      font-size: 20px;
-      margin-bottom: 12px;
-    }
-
-    .time-row {
-      display: flex;
-      gap: 24px;
-    }
-
-    .time-col label {
-      display: block;
-      font-size: 11px;
-      color: rgba(255,255,255,0.5);
-      margin-bottom: 2px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-    }
-
-    .time-col .time-val {
-      font-family: 'interstate', sans-serif;
-      font-weight: 700;
-      font-size: 22px;
-    }
-
-    .time-col .time-val.delayed { color: var(--yellow); }
-
-    .delay-note {
-      margin-top: 8px;
-      font-size: 13px;
-      color: var(--yellow);
-      font-weight: 600;
     }
 
     /* Stops list */
@@ -618,8 +572,11 @@
 
 <div id="status-band">
   <span class="status-pill unknown" id="status-pill">—</span>
-  <span id="status-detail">Fetching train data…</span>
-  <span id="last-updated">Loading…</span>
+  <div class="status-text">
+    <div id="status-detail">Fetching train data…</div>
+    <div id="status-eta"></div>
+    <div id="last-updated">Loading…</div>
+  </div>
 </div>
 
 <div id="loading">
@@ -648,21 +605,6 @@
 
 <div class="layout" id="main-layout" style="display:none; flex:1;">
   <div class="sidebar" id="sidebar">
-    <div class="my-station" id="my-station-card" style="display:none;">
-      <p class="my-station-label">Your Station</p>
-      <h2 id="my-station-name">—</h2>
-      <div class="time-row">
-        <div class="time-col">
-          <label>Scheduled</label>
-          <div class="time-val" id="sched-time">—</div>
-        </div>
-        <div class="time-col">
-          <label>Estimated</label>
-          <div class="time-val" id="est-time">—</div>
-        </div>
-      </div>
-      <div class="delay-note" id="delay-note" style="display:none;"></div>
-    </div>
     <div class="stops-header">All Stops</div>
     <div id="stops-list"></div>
   </div>
@@ -906,40 +848,27 @@
     return Math.max(delayMin(stop.arr, stop.schArr), delayMin(stop.dep, stop.schDep));
   }
 
-  // Shown only when there's something worth saying: the train is running
-  // late, or Amtrak is flagging a disruption. One line: where it is + how late.
-  function renderAlertBand(train, stations, passedStops, currentDelay, myStop) {
+  // Where the train is right now, in a few words.
+  function motionText(train, stations) {
+    const name = s => s.name || s.code;
+    const atStation = stations.find(s => s.status === 'Station');
+    const anyPassed = stations.some(s => ['Departed', 'Arrived', 'Station'].includes(s.status));
+    const next = stations.find(s => !['Departed', 'Arrived', 'Station'].includes(s.status));
+    if (atStation)                return `at ${name(atStation)} now`;
+    if (!anyPassed && stations[0]) return `hasn't left ${name(stations[0])} yet`;
+    if (!next)                    return 'arrived at the last stop';
+    if (train.velocity >= 1)      return `heading to ${name(next)}`;
+    return `stopped before ${name(next)}`;
+  }
+
+  // Yellow band = something is actually wrong, not just "late" (the pill
+  // already says that). amtraker carries no Amtrak written alerts except a
+  // rare statusMsg like "SERVICE DISRUPTION".
+  function renderAlertBand(train) {
     const band = document.getElementById('alert-band');
-    const lines = [];
-
-    if ((train.statusMsg || '').trim()) lines.push(`Amtrak says: ${train.statusMsg.trim().toLowerCase()}`);
-
-    // One delay number per screen: if the rider picked a stop they haven't
-    // reached yet, the band uses the same projected delay as the status pill,
-    // and says which stop it's about. Otherwise it's the delay right now.
-    const myStopAhead = myStop && !['Departed', 'Arrived'].includes(myStop.status);
-    const bandDelay   = myStopAhead ? delayMin(myStop.arr, myStop.schArr) : currentDelay;
-    if (passedStops.length > 0 && bandDelay > 5) {
-      const atStation = stations.find(s => s.status === 'Station');
-      const next      = stations.find(s => !['Departed', 'Arrived', 'Station'].includes(s.status));
-      const nextName  = next ? (next.name || next.code) : '';
-      let motion;
-      if (atStation)                 motion = `at ${atStation.name || atStation.code} now`;
-      else if (train.velocity >= 1)  motion = nextName ? `heading to ${nextName}` : 'moving';
-      else                           motion = nextName ? `stopped before ${nextName}` : 'stopped';
-      const late = myStopAhead
-        ? `about ${bandDelay} min late to ${myStop.name || myStop.code}`
-        : `about ${bandDelay} min late`;
-      lines.push(`${motion} · ${late}`);
-    }
-
-    band.style.display = lines.length ? 'block' : 'none';
-    band.innerHTML = '';
-    lines.forEach(l => {
-      const div = document.createElement('div');
-      div.textContent = l;
-      band.appendChild(div);
-    });
+    const msg = (train.statusMsg || '').trim();
+    band.style.display = msg ? 'block' : 'none';
+    band.textContent = msg ? `Amtrak says: ${msg.toLowerCase()}` : '';
   }
 
   // ── Render ────────────────────────────────────────────────────
@@ -984,34 +913,53 @@
     const passedStops = stations.filter(s => s.status === 'Departed' || s.status === 'Arrived' || s.status === 'Station');
     const lastPassed  = passedStops[passedStops.length - 1];
     let currentDelay  = 0;
-    let asOf          = '';
     if (lastPassed) {
       currentDelay = passedDelay(lastPassed);
-      asOf = lastPassed.status === 'Station'
-        ? ` · at ${lastPassed.name || lastPassed.code}`
-        : ` · as of ${lastPassed.name || lastPassed.code}`;
     } else if (stations[0]) {
       currentDelay = delayMin(stations[0].dep, stations[0].schDep);
-      asOf = ` · hasn't left ${stations[0].name || stations[0].code} yet`;
     }
-    const overallDelay = myStop ? delayMin(myStop.arr, myStop.schArr) : currentDelay;
-    const where        = myStop ? '' : asOf;
+    // Your stop: projected arrival delay, or once the train has left it, the
+    // real delay there (worse of arr/dep, e.g. 777 arrived Irvine early but left +15).
+    const myStopPassed = myStop && ['Departed', 'Arrived'].includes(myStop.status);
+    const overallDelay = !myStop ? currentDelay
+      : myStopPassed ? passedDelay(myStop) : delayMin(myStop.arr, myStop.schArr);
 
     const pill   = document.getElementById('status-pill');
     const detail = document.getElementById('status-detail');
+    const eta    = document.getElementById('status-eta');
 
+    // The pill is the only place the delay number appears.
     if (overallDelay > 5) {
-      pill.className  = 'status-pill delayed';
+      pill.className   = 'status-pill delayed';
       pill.textContent = `+${overallDelay} min`;
-      detail.textContent = `Train is running late${where}`;
     } else if (overallDelay < -1) {
-      pill.className  = 'status-pill on-time';
-      pill.textContent = 'Early';
-      detail.textContent = `${Math.abs(overallDelay)} min ahead of schedule${where}`;
+      pill.className   = 'status-pill on-time';
+      pill.textContent = `${Math.abs(overallDelay)} min early`;
     } else {
-      pill.className  = 'status-pill on-time';
+      pill.className   = 'status-pill on-time';
       pill.textContent = 'On Time';
-      detail.textContent = `Running on schedule${where}`;
+    }
+
+    detail.textContent = motionText(train, stations);
+
+    // Second line: when it reaches your stop (what you act on), or with no
+    // stop picked, which stop the delay number comes from.
+    eta.innerHTML = '';
+    if (myStop) {
+      const stopName = myStop.name || myStop.code;
+      const passedMine = ['Departed', 'Arrived'].includes(myStop.status);
+      const t = document.createElement('span');
+      t.className = `eta-time${overallDelay > 5 ? ' delayed' : ''}`;
+      if (passedMine) {
+        t.textContent = fmtTime(myStop.dep || myStop.arr);
+        eta.append(`left ${stopName} at `, t);
+      } else {
+        t.textContent = `${overallDelay > 5 ? '~' : ''}${fmtTime(myStop.arr || myStop.schArr)}`;
+        eta.append(`${myStop.status === 'Station' ? 'at' : 'arrives'} ${stopName} `, t);
+        if (Math.abs(overallDelay) > 1) eta.append(` · sched ${fmtTimeShort(myStop.schArr)}`);
+      }
+    } else if (lastPassed && lastPassed.status !== 'Station') {
+      eta.textContent = `delay as of ${lastPassed.name || lastPassed.code}`;
     }
 
     // Station chip
@@ -1026,31 +974,7 @@
     // feed since amtraker carries none of Amtrak's written status messages
     // (statusMsg is ' ' for nearly every Amtrak train; alerts is always []).
     // Note eventCode is the next station's code, not an on-time flag.
-    renderAlertBand(train, stations, passedStops, currentDelay, myStop);
-
-    // My station card
-    if (myStop) {
-      document.getElementById('my-station-card').style.display = 'block';
-      document.getElementById('my-station-name').textContent =
-        myStop.name ? `${myStop.name} (${myStop.code})` : myStop.code;
-
-      const delay = delayMin(myStop.arr, myStop.schArr);
-      const schedEl = document.getElementById('sched-time');
-      const estEl   = document.getElementById('est-time');
-      const delayEl = document.getElementById('delay-note');
-
-      schedEl.textContent = fmtTime(myStop.schArr);
-      estEl.textContent   = fmtTime(myStop.arr) || fmtTime(myStop.schArr);
-
-      if (delay > 5) {
-        estEl.className = 'time-val delayed';
-        delayEl.style.display = 'block';
-        delayEl.textContent   = `running ${delay} min late`;
-      } else {
-        estEl.className = 'time-val';
-        delayEl.style.display = 'none';
-      }
-    }
+    renderAlertBand(train);
 
     // Stops list
     const list = document.getElementById('stops-list');
