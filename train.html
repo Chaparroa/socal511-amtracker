@@ -906,8 +906,8 @@
     return Math.max(delayMin(stop.arr, stop.schArr), delayMin(stop.dep, stop.schDep));
   }
 
-  // Shown only when there's something worth saying: running late, a delay
-  // that's changing, or Amtrak flagging a disruption.
+  // Shown only when there's something worth saying: the train is running
+  // late, or Amtrak is flagging a disruption. One line: where it is + how late.
   function renderAlertBand(train, stations, passedStops, currentDelay, myStop) {
     const band = document.getElementById('alert-band');
     const lines = [];
@@ -931,18 +931,6 @@
         ? `about ${bandDelay} min late to ${myStop.name || myStop.code}`
         : `about ${bandDelay} min late`;
       lines.push(`${motion} · ${late}`);
-    }
-
-    // Trend over the last few passed stops — enough of a window to smooth
-    // out single-stop noise, recent enough to reflect what's happening now.
-    const recent = passedStops.slice(-4);
-    if (recent.length >= 2) {
-      const first = recent[0], last = recent[recent.length - 1];
-      const d1 = passedDelay(first), d2 = passedDelay(last);
-      const fmt = d => (d >= 0 ? `+${d}` : `${d}`);
-      const span = `${fmt(d1)} at ${first.name || first.code} → ${fmt(d2)} at ${last.name || last.code}`;
-      if (d2 - d1 >= 5)                lines.push(`delay growing: ${span}`);
-      else if (d1 - d2 >= 5 && d1 > 5) lines.push(`making up time: ${span}`);
     }
 
     band.style.display = lines.length ? 'block' : 'none';
